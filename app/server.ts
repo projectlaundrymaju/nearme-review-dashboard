@@ -5,7 +5,7 @@ import { googleFetch } from './google-fetch';
 import { validMapPoint } from './location-map-links';
 import { encodeBase64 as b64 } from './base64';
 
-export const ORIGIN=env.DASHBOARD_ORIGIN||'https://balieasy-review-monitor.shevanan.chatgpt.site';
+export const ORIGIN=(env.DASHBOARD_ORIGIN||'https://nearme-review-dashboard.projectlaundrymaju.workers.dev').replace(/\/+$/,'');
 export const REDIRECT=ORIGIN+'/api/google/callback';
 const SCOPE='https://www.googleapis.com/auth/business.manage';
 const encoder=new TextEncoder();
@@ -17,21 +17,30 @@ export async function endpoint(fn:()=>Promise<Response>){try{return await fn();}
 const unb64=(s:string)=>Uint8Array.from(atob(s),c=>c.charCodeAt(0));
 export function random(){return b64(crypto.getRandomValues(new Uint8Array(32))).replaceAll('+','-').replaceAll('/','_').replaceAll('=','');}
 export async function hash(s:string){return b64(new Uint8Array(await crypto.subtle.digest('SHA-256',encoder.encode(s)))).replaceAll('+','-').replaceAll('/','_').replaceAll('=','');}
-async function key(){if(!env.DATA_ENCRYPTION_KEY)throw new Error('Kunci penyimpanan belum dikonfigurasi.');return crypto.subtle.importKey('raw',unb64(env.DATA_ENCRYPTION_KEY),'AES-GCM',false,['encrypt','decrypt']);}
+async function key(){
+ if(!env.DATA_ENCRYPTION_KEY)throw new Error('Kunci penyimpanan belum dikonfigurasi.');
+ let raw:Uint8Array;
+ try{
+  const decoded=unb64(env.DATA_ENCRYPTION_KEY);
+  raw=decoded.length===16||decoded.length===32?decoded:new Uint8Array(await crypto.subtle.digest('SHA-256',encoder.encode(env.DATA_ENCRYPTION_KEY)));
+ }catch{
+  raw=new Uint8Array(await crypto.subtle.digest('SHA-256',encoder.encode(env.DATA_ENCRYPTION_KEY)));
+ }
+ return crypto.subtle.importKey('raw',raw,'AES-GCM',false,['encrypt','decrypt']);
+}
 export async function seal(value:unknown){const iv=crypto.getRandomValues(new Uint8Array(12));const ciphertext=await crypto.subtle.encrypt({name:'AES-GCM',iv},await key(),encoder.encode(JSON.stringify(value)));return b64(iv)+'.'+b64(new Uint8Array(ciphertext));}
 export async function open<T>(value:string):Promise<T>{const [iv,body]=value.split('.');const clear=await crypto.subtle.decrypt({name:'AES-GCM',iv:unb64(iv)},await key(),unb64(body));return JSON.parse(new TextDecoder().decode(clear));}
 export async function read<T>(u:string,k:string):Promise<T|null>{const row=await db().prepare('SELECT value FROM settings WHERE id=?').bind(u+':'+k).first<{value:string}>();return row?open<T>(row.value):null;}
 export async function write(u:string,k:string,v:unknown){await db().prepare('INSERT INTO settings(id,value) VALUES(?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value').bind(u+':'+k,await seal(v)).run();}
 export type Config={clientId:string;clientSecret:string;projectId:string};
 export type Token={accessToken:string;refreshToken:string;expires:number};
-export async function bulkFileScope(u:string){const token=await read<Token>(u,'token');return token?hash('balieasy-browser-bulk-files:'+u+':'+token.refreshToken):'';}
+export async function bulkFileScope(u:string){const token=await read<Token>(u,'token');return token?hash('nearme-browser-bulk-files:'+u+':'+token.refreshToken):'';}
 export async function saveConfig(u:string,body:any){
  const c=body?.web;
  if(!c||typeof c.client_id!=='string'||!c.client_id.endsWith('.apps.googleusercontent.com')||typeof c.client_secret!=='string'||!c.client_secret)throw new Error('Pilih JSON OAuth untuk tipe Web application.');
- if(c.project_id!=='intense-plate-511502-n3')throw new Error('JSON ini bukan dari proyek Google Map Dashboard yang disetujui.');
  const old=await read<Config>(u,'config');
  if(old&&old.clientId!==c.client_id)await disconnect(u);
- await write(u,'config',{clientId:c.client_id,clientSecret:c.client_secret,projectId:c.project_id});
+ await write(u,'config',{clientId:c.client_id,clientSecret:c.client_secret,projectId:c.project_id||''});
 }
 async function tokenRequest(params:Record<string,string>){
  const r=await googleFetch('https://oauth2.googleapis.com/token',{method:'POST',body:new URLSearchParams(params)});
@@ -105,8 +114,6 @@ export async function syncLocation(u:string,id:string){
  }
  if(!complete)throw new Error('Review belum selesai diambil. Data lama tetap dipertahankan.');
  const unique=[...new Map(reviews.map(r=>[r.id,r])).values()];
- // A completed page sequence can differ from Google's reported total. Preserve
- // usable reviews, expose that discrepancy, and never label counts as complete.
  const coverage={fetched:unique.length,reported:total,matches:unique.length===total};
  const updated={...l,rating,total,reviews:unique,coverage,synced:new Date().toISOString()};
  await db().prepare('INSERT INTO snapshots(id,user,value,updated) VALUES(?,?,?,?) ON CONFLICT(id) DO UPDATE SET value=excluded.value,updated=excluded.updated').bind(u+':'+id,u,await seal(updated),Date.now()).run();return updated;
